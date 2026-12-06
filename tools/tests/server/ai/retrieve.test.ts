@@ -111,6 +111,43 @@ describe('retrieve', () => {
     const { candidates } = retrieve('上海粤菜', ENTRIES, ENUMS)
     expect(candidates[0]?.id).toBe('a') // 唯一命中
   })
+
+  it('存在营业中餐厅时排除已闭店餐厅，全闭店时回退不返回空', () => {
+    const mixed: IndexEntry[] = [
+      makeEntry({ id: 'closed-top', name: '高分闭店', cuisine: '西餐', status: 'closed', rating: 5 }),
+      makeEntry({ id: 'open-good', name: '营业西餐', cuisine: '西餐', status: 'open', rating: 4 }),
+    ]
+    const { candidates } = retrieve('上海西餐', mixed, ENUMS)
+    expect(candidates.map((c) => c.id)).toEqual(['open-good'])
+
+    const allClosed: IndexEntry[] = [
+      makeEntry({ id: 'closed-only', name: '唯一闭店', cuisine: '西餐', status: 'closed', rating: 4 }),
+    ]
+    const fallback = retrieve('上海西餐', allClosed, ENUMS)
+    expect(fallback.candidates.map((c) => c.id)).toEqual(['closed-only'])
+  })
+
+  it('连锁多样性轮询：高分连锁不占满 30 个候选槽位，覆盖全部不同品牌', () => {
+    const pool: IndexEntry[] = [
+      ...Array.from({ length: 20 }, (_, i) =>
+        makeEntry({ id: `chain-a-${i}`, name: '连锁甲', cuisine: '本帮菜', rating: 5 }),
+      ),
+      ...Array.from({ length: 20 }, (_, i) =>
+        makeEntry({ id: `chain-b-${i}`, name: '连锁乙', cuisine: '本帮菜', rating: 5 }),
+      ),
+      ...Array.from({ length: 20 }, (_, i) =>
+        makeEntry({ id: `single-${i}`, name: `单店${i}`, cuisine: '本帮菜', rating: 4 }),
+      ),
+    ]
+    const { candidates } = retrieve('随便推荐上海餐厅', pool, ENUMS)
+    expect(candidates).toHaveLength(30)
+    const names = new Set(candidates.map((c) => c.name))
+    expect(names.has('连锁甲')).toBe(true)
+    expect(names.has('连锁乙')).toBe(true)
+    for (let i = 0; i < 20; i++) {
+      expect(names.has(`单店${i}`)).toBe(true)
+    }
+  })
 })
 
 describe('knownCitiesFrom', () => {

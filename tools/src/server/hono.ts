@@ -8,6 +8,10 @@ import { draft } from './ai/draft'
 import { enumsFromEntries } from './ai/retrieve'
 import { NOOP_TRACER, type Tracer, type TraceContext } from './observability/tracer'
 import { PROBE_HISTORY_KEY, healthRate, type ProbeHistory } from './probe'
+import type { RestaurantEnums } from '../types'
+import schemaEnums from '../../../schema/enums.json'
+
+const DRAFT_ENUMS: RestaurantEnums = schemaEnums
 
 type Variables = { traceCtx: TraceContext }
 
@@ -231,11 +235,10 @@ export function createApp(loader: DataLoader, llm?: LlmClient, tracer: Tracer = 
       return c.json({ error: `description 不超过 ${MAX_AI_INPUT} 字` }, 400)
     }
     const all = await loader.loadAll()
-    const enums = enumsFromEntries(all)
     const traceCtx: TraceContext | undefined = c.get('traceCtx')
     const ctx = traceCtx ?? NOOP_TRACER.begin('POST /api/ai/draft', 'POST')
     try {
-      const result = await draft(description, all, enums, llm, ctx)
+      const result = await draft(description, all, DRAFT_ENUMS, llm, ctx)
       return c.json(result)
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'AI 草稿生成失败'

@@ -1,11 +1,12 @@
 // LLM 调用封装。抽象出 LlmClient 接口，便于测试注入 mock；
 // Worker 实现用 env.AI.run + AI Gateway（缓存与限流）。
 
-// 主力模型：通义千问 Qwen3-30b（中文菜系理解准确，当前推荐任务输出退化，等恢复）。
-// 备选实测均不理想：glm-4.7-flash binding 不支持（仅 AI Search 可用）；
-// gemma-4-26b-a4b binding 可用但中文菜系理解差（"本帮菜"推成"火锅"，严重跑偏）。
-export const MODEL = '@cf/qwen/qwen3-30b-a3b-fp8'
+// 主力模型：通义千问 Qwen3.8-27B（原 qwen3-30b-a3b-fp8 已于 2026-11-20 下线，5028）。
+// 免费层可用（paid: false），262K 上下文，中文菜系理解准确；显式关闭 thinking 以降低首字延迟与成本。
+export const MODEL = '@cf/qwen/qwen3.8-27b'
 export const GATEWAY_ID = 'default'
+export const MAX_COMPLETION_TOKENS = 1536
+export const TEMPERATURE = 0.3
 
 export interface LlmInput {
   system: string
@@ -25,28 +26,54 @@ export interface LlmClient {
   streamRun?(input: LlmInput): Promise<ReadableStream<string>>
 }
 
+export interface AiRunInput {
+  messages: { role: string; content: string }[]
+  stream?: boolean
+  max_completion_tokens?: number
+  temperature?: number
+  chat_template_kwargs?: { enable_thinking?: boolean; clear_thinking?: boolean }
+}
+
 // Worker AI binding 的最小类型（避免直接依赖全局 Ai 类型，便于 Node 侧引用）。
-// 注意：response 字段可能是 string（纯文本模型）或已解析的对象（当输出是合法 JSON 时，
-// 部分模型如 qwen3-30b 会把 response 解析成对象），运行时需做归一化。
+// 兼容旧版 { response } 与 OpenAI chat-completion 风格 { choices:[{message:{content}}] }。
 export interface AiBinding {
   run(
     model: string,
-    input: { messages: { role: string; content: string }[]; stream?: boolean },
+    input: AiRunInput,
     options?: { gateway?: { id: string; skipCache?: boolean; cacheTtl?: number } },
-  ): Promise<{ response?: unknown; result?: { response?: unknown }; usage?: { prompt_tokens?: number; completion_tokens?: number } }>
+  ): Promise<{
+    response?: unknown
+    choices?: unknown[]
+    result?: { response?: unknown; choices?: unknown[] }
+    usage?: { prompt_tokens?: number; completion_tokens?: number }
+  }>
+}
+
+// 剥离推理模型可能附带的 <think>...</think>（含未闭合尾部截断）。
+export function stripThinkTags(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>\s*/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
 }
 
 // 把 AI binding 返回的 response 归一化为字符串。
-// 兼容两种风格：qwen 的 { response } 与 chat-completion 的 { choices:[{message:{content}}] }。
+// 兼容两种风格：旧版 { response } 与 chat-completion 的 { choices:[{message:{content}}] }。
 function normalizeResponse(value: unknown): string {
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') return stripThinkTags(value)
   if (value !== null && typeof value === 'object') {
     const o = value as Record<string, unknown>
-    if (typeof o.response === 'string') return o.response
-    if (Array.isArray(o.choices) && o.choices[0] !== null && typeof o.choices[0] === 'object') {
-      const choice = o.choices[0] as Record<string, unknown>
-      const msg = choice.message as Record<string, unknown> | undefined
-      if (msg && typeof msg.content === 'string') return msg.content
+    if (typeof o.response === 'string') return stripThinkTags(o.response)
+    if (Array.isArray(o.choices)) {
+      const first = o.choices[0]
+      if (first !== null && typeof first === 'object') {
+        const msg = (first as Record<string, unknown>).message
+        if (msg !== null && typeof msg === 'object') {
+          const content = (msg as Record<string, unknown>).content
+          if (typeof content === 'string') return stripThinkTags(content)
+        }
+      }
+      // OpenAI 格式下 content 为 null（如推理耗尽 token）必须返回空串，避免把外层包装序列化为 JSON。
+      return ''
     }
     return JSON.stringify(value)
   }
@@ -64,12 +91,14 @@ export function createWorkerLlm(ai: AiBinding, gatewayId = GATEWAY_ID): LlmClien
             { role: 'system', content: input.system },
             { role: 'user', content: input.user },
           ],
+          max_completion_tokens: MAX_COMPLETION_TOKENS,
+          temperature: TEMPERATURE,
+          chat_template_kwargs: { enable_thinking: false },
         },
         { gateway: { id: gatewayId, skipCache: true } },
       )
-      // Workers AI 文本生成返回 { response } 或 { result: { response } }。
-      // response 可能是字符串或对象（见 AiBinding 注释），统一归一化为字符串。
-      const raw = resp.response ?? resp.result?.response ?? resp
+      // Workers AI 文本生成返回 { response }、{ choices } 或 { result: { response | choices } }。
+      const raw = resp.response ?? resp.result?.response ?? resp.result ?? resp
       const text = normalizeResponse(raw)
       const usage = resp.usage
         ? { promptTokens: resp.usage.prompt_tokens, completionTokens: resp.usage.completion_tokens }
@@ -88,6 +117,9 @@ export function createWorkerLlm(ai: AiBinding, gatewayId = GATEWAY_ID): LlmClien
             { role: 'user', content: input.user },
           ],
           stream: true,
+          max_completion_tokens: MAX_COMPLETION_TOKENS,
+          temperature: TEMPERATURE,
+          chat_template_kwargs: { enable_thinking: false },
         },
         { gateway: { id: gatewayId, skipCache: true } },
       )
@@ -110,13 +142,21 @@ export function createWorkerLlm(ai: AiBinding, gatewayId = GATEWAY_ID): LlmClien
                 if (token !== null) controller.enqueue(token)
               }
             }
-            // flush 残留
-            const token = tokenFromLine(buffer)
-            if (token !== null) controller.enqueue(token)
+            // flush decoder 尾字节及未带换行符的最后一行
+            buffer += decoder.decode()
+            for (const line of buffer.split('\n')) {
+              const token = tokenFromLine(line)
+              if (token !== null) controller.enqueue(token)
+            }
+            controller.close()
+          } catch (err) {
+            controller.error(err)
           } finally {
             reader.releaseLock()
-            controller.close()
           }
+        },
+        cancel() {
+          return reader.cancel()
         },
       })
     },

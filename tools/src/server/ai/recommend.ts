@@ -1,7 +1,7 @@
 import type { IndexEntry, RestaurantEnums, RecommendResponse, RecommendPick } from '../../types'
 import { retrieve } from './retrieve'
 import { buildRecommendPrompt, buildRecommendStreamPrompt } from './prompt'
-import { parseJsonResponse, MODEL, type LlmClient, GATEWAY_ID } from './llm'
+import { parseJsonResponse, stripThinkTags, MODEL, type LlmClient, GATEWAY_ID } from './llm'
 import type { TraceContext } from '../observability/tracer'
 
 // LLM 单次返回的原始结构（picks 的 id 可能不存在于候选集，需校验）
@@ -37,6 +37,16 @@ function repairPick(obj: Record<string, unknown>): { id?: string; name?: string;
   return out.id || out.name ? out : null
 }
 
+function normalizeScore(raw: unknown): number {
+  let n: number
+  if (typeof raw === 'number') n = raw
+  else if (typeof raw === 'string' && raw.trim() !== '') n = Number(raw)
+  else return 0
+  if (!Number.isFinite(n)) return 0
+  if (n > 1 && n <= 100) n = n / 100
+  return Math.min(1, Math.max(0, n))
+}
+
 // 校验 picks：先尝试畸形修复，再 id 优先匹配候选集，id 无效时按 name 回退。
 // 无匹配或重复的 pick 丢弃（防幻觉）。recommend 与 recommendStream 共用。
 function validatePicks(
@@ -55,7 +65,7 @@ function validatePicks(
     const repaired = repairPick(p)
     const src = (repaired ?? p) as Record<string, unknown>
     const reason = typeof src.reason === 'string' ? src.reason : ''
-    const score = typeof src.score === 'number' ? src.score : 0
+    const score = normalizeScore(src.score)
     const idRaw = typeof src.id === 'string' ? src.id : ''
     // id 优先；id 无效时用 name 回退
     let entry: IndexEntry | undefined = idRaw ? idToEntry.get(idRaw) : undefined
@@ -139,17 +149,22 @@ export class StreamAnswerParser {
     return ''
   }
 
+  private visibleFull(): string {
+    return stripThinkTags(this.full)
+  }
+
   // 当前已确定的 answer 文本（去掉未闭合的尾标签前缀）
   private currentAnswer(): string {
-    const start = this.full.indexOf('<answer>')
+    const visible = this.visibleFull()
+    const start = visible.indexOf('<answer>')
     if (start === -1) return ''
     const afterStart = start + 8
-    const end = this.full.indexOf('</answer>', afterStart)
-    if (end !== -1) return this.full.slice(afterStart, end)
+    const end = visible.indexOf('</answer>', afterStart)
+    if (end !== -1) return visible.slice(afterStart, end)
     // answer 未闭合：取到 <picks> 前（若已开始 picks），否则取到尾部（去掉未完成标签）
-    const picksStart = this.full.indexOf('<picks>', afterStart)
-    if (picksStart !== -1) return this.full.slice(afterStart, picksStart)
-    const tail = this.full.slice(afterStart)
+    const picksStart = visible.indexOf('<picks>', afterStart)
+    if (picksStart !== -1) return visible.slice(afterStart, picksStart)
+    const tail = visible.slice(afterStart)
     const lt = tail.lastIndexOf('<')
     if (lt !== -1 && tail.length - lt < 10) return tail.slice(0, lt) // 去掉可能的未闭合标签
     return tail
@@ -160,11 +175,23 @@ export class StreamAnswerParser {
   }
 
   getPicksJson(): string {
-    const start = this.full.indexOf('<picks>')
-    if (start === -1) return ''
-    const afterStart = start + 7
-    const end = this.full.indexOf('</picks>', afterStart)
-    return end !== -1 ? this.full.slice(afterStart, end).trim() : this.full.slice(afterStart).trim()
+    const visible = this.visibleFull()
+    const start = visible.indexOf('<picks>')
+    if (start !== -1) {
+      const afterStart = start + 7
+      const end = visible.indexOf('</picks>', afterStart)
+      return end !== -1 ? visible.slice(afterStart, end).trim() : visible.slice(afterStart).trim()
+    }
+    // 回退：模型漏写 <picks> 标签但 </answer> 后直接跟 JSON
+    const answerEnd = visible.indexOf('</answer>')
+    if (answerEnd !== -1) {
+      return visible.slice(answerEnd + 9).trim()
+    }
+    return ''
+  }
+
+  getFullText(): string {
+    return this.visibleFull().trim()
   }
 }
 
@@ -222,17 +249,31 @@ export async function* recommendStream(
   }
   streamAnswer = parser.getAnswer() || streamAnswer
 
-  // ② 流式 picks：从 parser 提取 + repairPick 容错（qwen 流式 picks 偶发畸形）
+  // ② 流式 picks：从 parser 提取 + repairPick 容错；若未输出 XML 标签则兜底解析整段 JSON
   const picksJson = parser.getPicksJson()
   let picks: RecommendPick[] = []
   let dropped = 0
   let parseError: string | undefined
   try {
-    const parsed = parseJsonResponse(picksJson) as LlmRecommendResult
-    const v = validatePicks(parsed, candidates)
-    picks = v.picks
-    dropped = v.dropped
-    ctx?.event({ type: 'ai_parse', route: 'recommend-stream', ok: true, detail: { ok: true, picks: picks.length, dropped } })
+    if (!picksJson && !streamAnswer) {
+      const parsedRaw = parseJsonResponse(parser.getFullText())
+      if (!isObj(parsedRaw)) throw new Error('LLM 响应不是 JSON 对象')
+      const parsed = parsedRaw as LlmRecommendResult
+      if (typeof parsed.answer === 'string' && parsed.answer.trim()) {
+        streamAnswer = parsed.answer.trim()
+        yield { type: 'answer_chunk', data: { text: streamAnswer } }
+      }
+      const v = validatePicks(parsed, candidates)
+      picks = v.picks
+      dropped = v.dropped
+      ctx?.event({ type: 'ai_parse', route: 'recommend-stream', ok: true, detail: { ok: true, picks: picks.length, dropped, fallbackJson: true } })
+    } else {
+      const parsed = parseJsonResponse(picksJson) as LlmRecommendResult
+      const v = validatePicks(parsed, candidates)
+      picks = v.picks
+      dropped = v.dropped
+      ctx?.event({ type: 'ai_parse', route: 'recommend-stream', ok: true, detail: { ok: true, picks: picks.length, dropped } })
+    }
   } catch (e) {
     parseError = e instanceof Error ? e.message : 'parse fail'
     ctx?.event({ type: 'ai_parse', route: 'recommend-stream', ok: false, detail: { ok: false, error: parseError } })
@@ -240,6 +281,6 @@ export async function* recommendStream(
   ctx?.event({ type: 'ai_result', route: 'recommend-stream', ok: true, detail: { picks: picks.length, dropped } })
   yield {
     type: 'result',
-    data: { answer: streamAnswer || '推荐生成失败', picks, candidates_considered: candidates.length, model: MODEL },
+    data: { answer: streamAnswer || parser.getFullText() || '推荐生成失败', picks, candidates_considered: candidates.length, model: MODEL },
   }
 }

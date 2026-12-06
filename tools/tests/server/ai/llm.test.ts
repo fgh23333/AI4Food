@@ -1,5 +1,16 @@
 import { describe, it, expect } from 'vitest'
-import { parseJsonResponse, LlmResponseError, createWorkerLlm, extractToken, type AiBinding } from '../../../src/server/ai/llm'
+import {
+  parseJsonResponse,
+  LlmResponseError,
+  createWorkerLlm,
+  extractToken,
+  MODEL,
+  MAX_COMPLETION_TOKENS,
+  TEMPERATURE,
+  stripThinkTags,
+  type AiBinding,
+  type AiRunInput,
+} from '../../../src/server/ai/llm'
 
 describe('parseJsonResponse', () => {
   it('解析纯 JSON 对象', () => {
@@ -75,6 +86,107 @@ describe('createWorkerLlm', () => {
     const llm = createWorkerLlm(mockAi({ response: { ok: true } }))
     const out = await llm.run({ system: 's', user: 'u' })
     expect(parseJsonResponse(out.text)).toEqual({ ok: true })
+  })
+
+  it('OpenAI choices 格式提取 message.content 并兼容 result.choices', async () => {
+    const llm1 = createWorkerLlm(mockAi({ choices: [{ message: { content: '{"answer":"hi","picks":[]}' } }] }))
+    const out1 = await llm1.run({ system: 's', user: 'u' })
+    expect(out1.text).toBe('{"answer":"hi","picks":[]}')
+
+    const llm2 = createWorkerLlm(mockAi({ result: { choices: [{ message: { content: '{"a":1}' } }] } }))
+    const out2 = await llm2.run({ system: 's', user: 'u' })
+    expect(out2.text).toBe('{"a":1}')
+  })
+
+  it('choices[].message.content 为 null 时返回空串而不序列化外层对象', async () => {
+    const llm = createWorkerLlm(
+      mockAi({ id: 'x', choices: [{ message: { content: null, reasoning_content: 'thinking' } }] }),
+    )
+    const out = await llm.run({ system: 's', user: 'u' })
+    expect(out.text).toBe('')
+  })
+
+  it('run 与 streamRun 传入预期模型与关闭 thinking 的推理参数', async () => {
+    const calls: Array<{ model: string; input: AiRunInput }> = []
+    const ai: AiBinding = {
+      async run(model, input) {
+        calls.push({ model, input })
+        if (input.stream) {
+          const enc = new TextEncoder()
+          return new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'))
+              c.close()
+            },
+          }) as never
+        }
+        return { choices: [{ message: { content: '{}' } }] }
+      },
+    }
+    const llm = createWorkerLlm(ai)
+    await llm.run({ system: 's', user: 'u' })
+    const stream = await llm.streamRun!({ system: 's', user: 'u' })
+    const reader = stream.getReader()
+    while (!(await reader.read()).done) {
+      // drain
+    }
+
+    expect(MODEL).toBe('@cf/qwen/qwen3.8-27b')
+    expect(calls).toHaveLength(2)
+    for (const call of calls) {
+      expect(call.model).toBe(MODEL)
+      expect(call.input.max_completion_tokens).toBe(MAX_COMPLETION_TOKENS)
+      expect(call.input.temperature).toBe(TEMPERATURE)
+      expect(call.input.chat_template_kwargs).toEqual({ enable_thinking: false })
+    }
+  })
+
+  it('streamRun 解析 OpenAI SSE（含 reasoning_content 与无尾换行末行）', async () => {
+    const enc = new TextEncoder()
+    const ai: AiBinding = {
+      async run() {
+        return new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('data: {"choices":[{"delta":{"reasoning_content":"想一下"}}]}\n\n'))
+            c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"推荐"}}]}\n\n'))
+            // 最后一行故意不带末尾 \n
+            c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"这家"}}]}'))
+            c.close()
+          },
+        }) as never
+      },
+    }
+    const stream = await createWorkerLlm(ai).streamRun!({ system: 's', user: 'u' })
+    const reader = stream.getReader()
+    const tokens: string[] = []
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      tokens.push(value)
+    }
+    expect(tokens.join('')).toBe('推荐这家')
+  })
+
+  it('streamRun 上游读流抛错时下游 reader.read() 拒绝', async () => {
+    const ai: AiBinding = {
+      async run() {
+        return new ReadableStream<Uint8Array>({
+          pull() {
+            throw new Error('upstream boom')
+          },
+        }) as never
+      },
+    }
+    const stream = await createWorkerLlm(ai).streamRun!({ system: 's', user: 'u' })
+    const reader = stream.getReader()
+    await expect(reader.read()).rejects.toThrow('upstream boom')
+  })
+})
+
+describe('stripThinkTags', () => {
+  it('剥离完整与未闭合的 <think> 标签', () => {
+    expect(stripThinkTags('<think>推理</think>{"a":1}')).toBe('{"a":1}')
+    expect(stripThinkTags('<think>截断')).toBe('')
   })
 })
 

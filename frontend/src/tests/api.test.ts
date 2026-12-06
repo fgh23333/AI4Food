@@ -55,6 +55,14 @@ describe('askRecommend', () => {
     await expect(askRecommend('x')).rejects.toMatchObject({ name: 'ApiError', status: 500 })
   })
 
+  it('500 响应体含 JSON error 字段时提取纯文本消息', async () => {
+    mockFetch(jsonRes({ error: '模型已下线' }, 500))
+    const e = (await askRecommend('x').catch((err: unknown) => err)) as ApiError
+    expect(e).toBeInstanceOf(ApiError)
+    expect(e.status).toBe(500)
+    expect(e.message).toBe('模型已下线')
+  })
+
   it('503 抛 ApiError（AI 未就绪）', async () => {
     mockFetch(jsonRes({ error: 'no llm' }, 503))
     const e = (await askRecommend('x').catch((err: unknown) => err)) as ApiError
@@ -145,8 +153,39 @@ describe('askRecommendStream', () => {
     expect(init?.method).toBe('POST')
   })
 
-  it('error 事件抛 ApiError', async () => {
+  it('error 事件抛 ApiError（非 JSON 错误标 500，JSON 解析失败标 502）', async () => {
     mockFetch(sseRes([{ type: 'error', data: { message: 'AI 内部错误' } }]))
-    await expect(askRecommendStream('x', () => {})).rejects.toMatchObject({ name: 'ApiError' })
+    await expect(askRecommendStream('x', () => {})).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 500,
+      message: 'AI 内部错误',
+    })
+
+    mockFetch(sseRes([{ type: 'error', data: { message: 'LLM 响应无法解析为 JSON' } }]))
+    await expect(askRecommendStream('x', () => {})).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 502,
+    })
+  })
+
+  it('最后一行无尾随换行符时仍能解析 result 事件', async () => {
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"type":"answer_chunk","data":{"text":"推荐A"}}\n\n'))
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"result","data":{"answer":"推荐A","picks":[{"id":"x","reason":"r","score":0.9}],"candidates_considered":1,"model":"m"}}',
+          ),
+        )
+        controller.close()
+      },
+    })
+    mockFetch(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const chunks: string[] = []
+    const r = await askRecommendStream('x', (c) => chunks.push(c))
+    expect(chunks.join('')).toBe('推荐A')
+    expect(r.answer).toBe('推荐A')
+    expect(r.picks[0]?.id).toBe('x')
   })
 })

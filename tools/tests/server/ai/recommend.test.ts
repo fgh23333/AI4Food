@@ -138,6 +138,26 @@ describe('recommend', () => {
     expect(res.picks).toEqual([])
     expect(res.answer).toBe('无推荐')
   })
+
+  it('score 兼容百分制数字、数字字符串与负数钳制', async () => {
+    const llmText = JSON.stringify({
+      answer: '推荐',
+      picks: [
+        { id: 'cn-shanghai-a', reason: '百分制', score: 90 },
+        { id: 'cn-shanghai-b', reason: '字符串', score: '0.85' },
+      ],
+    })
+    const res = await recommend('上海', ENTRIES, ENUMS, mockLlm(llmText))
+    expect(res.picks[0]?.score).toBeCloseTo(0.9)
+    expect(res.picks[1]?.score).toBeCloseTo(0.85)
+
+    const negText = JSON.stringify({
+      answer: '推荐',
+      picks: [{ id: 'cn-shanghai-a', reason: '负数', score: -0.3 }],
+    })
+    const negRes = await recommend('上海', ENTRIES, ENUMS, mockLlm(negText))
+    expect(negRes.picks[0]?.score).toBe(0)
+  })
 })
 
 describe('StreamAnswerParser', () => {
@@ -165,6 +185,31 @@ describe('StreamAnswerParser', () => {
     p.feed('<answer>正在说')
     p.feed('<picks>{"picks":[]}</picks>')
     expect(p.getAnswer()).toBe('正在说')
+  })
+
+  it('忽略 <think> 块内的伪 <answer> 并只流式输出真答案', () => {
+    const p = new StreamAnswerParser()
+    let streamed = ''
+    for (const tok of [
+      '<think>示例',
+      '<answer>假</answer>',
+      '</think>',
+      '<answer>真',
+      '答案</answer>',
+      '<picks>{"picks":[]}</picks>',
+    ]) {
+      streamed += p.feed(tok)
+    }
+    expect(streamed).toBe('真答案')
+    expect(p.getAnswer()).toBe('真答案')
+    expect(p.getPicksJson()).toBe('{"picks":[]}')
+  })
+
+  it('缺少 <picks> 标签但 </answer> 后直接跟 JSON 时仍能提取 picks', () => {
+    const p = new StreamAnswerParser()
+    p.feed('<answer>推荐粤香楼</answer>\n{"picks":[{"id":"cn-shanghai-a","reason":"好","score":0.9}]}')
+    expect(p.getAnswer()).toBe('推荐粤香楼')
+    expect(p.getPicksJson()).toBe('{"picks":[{"id":"cn-shanghai-a","reason":"好","score":0.9}]}')
   })
 })
 
@@ -213,5 +258,28 @@ describe('recommendStream', () => {
     }
     expect(events.some((e) => e.type === 'answer_chunk')).toBe(true)
     expect(events.some((e) => e.type === 'result')).toBe(true)
+  })
+
+  it('模型忽略 XML 标签直接流式输出纯 JSON 时仍可回退提取 answer 与 picks', async () => {
+    const tokens = [
+      '{"answer":"推荐粤香楼",',
+      '"picks":[{"id":"cn-shanghai-a","reason":"好","score":0.9}]}',
+    ]
+    const events: Array<{ type: string; data: unknown }> = []
+    for await (const ev of recommendStream('上海粤菜', ENTRIES, ENUMS, mockStreamLlm(tokens))) {
+      events.push(ev as { type: string; data: unknown })
+    }
+    const answerText = events
+      .filter((e) => e.type === 'answer_chunk')
+      .map((e) => (e.data as { text: string }).text)
+      .join('')
+    expect(answerText).toBe('推荐粤香楼')
+    const result = events.find((e) => e.type === 'result')?.data as {
+      answer: string
+      picks: Array<{ id: string }>
+    }
+    expect(result.answer).toBe('推荐粤香楼')
+    expect(result.picks).toHaveLength(1)
+    expect(result.picks[0]?.id).toBe('cn-shanghai-a')
   })
 })
