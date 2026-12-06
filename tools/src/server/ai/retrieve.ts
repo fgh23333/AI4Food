@@ -65,14 +65,44 @@ export function enumsFromEntries(entries: IndexEntry[]): RestaurantEnums {
   }
 }
 
-// 规则检索：抽参数 -> filterBy -> 空集逐级放宽 -> 按 rating 降序 -> 截断。
+// 按品牌名轮询挑选候选，避免少数高分连锁分店占满全部候选名额。
+function selectDiverseCandidates(sorted: IndexEntry[], limit: number): IndexEntry[] {
+  if (sorted.length <= limit) return sorted
+  const buckets = new Map<string, IndexEntry[]>()
+  for (const entry of sorted) {
+    const list = buckets.get(entry.name)
+    if (list) list.push(entry)
+    else buckets.set(entry.name, [entry])
+  }
+  const result: IndexEntry[] = []
+  const queues = [...buckets.values()]
+  let round = 0
+  while (result.length < limit) {
+    let pickedInRound = false
+    for (const q of queues) {
+      const item = q[round]
+      if (item) {
+        result.push(item)
+        pickedInRound = true
+        if (result.length >= limit) break
+      }
+    }
+    if (!pickedInRound) break
+    round += 1
+  }
+  return result
+}
+
+// 规则检索：优先营业中 -> 抽参数 -> filterBy -> 空集逐级放宽 -> 按 rating 降序 -> 品牌轮询截断。
 // 放宽顺序：先去 q（最弱信号），再去 cuisine，最后去 city。
 export function retrieve(
   question: string,
   entries: IndexEntry[],
   enums: RestaurantEnums,
 ): { candidates: IndexEntry[]; params: QueryParams } {
-  const cities = knownCitiesFrom(entries)
+  const openEntries = entries.filter((e) => e.status === 'open')
+  const pool = openEntries.length > 0 ? openEntries : entries
+  const cities = knownCitiesFrom(pool)
   const base = extractParams(question, enums, cities)
 
   // 依次尝试：完整 -> 去 q -> 去 cuisine -> 去 city -> 全部
@@ -86,7 +116,7 @@ export function retrieve(
   let filtered: IndexEntry[] = []
   let usedParams: QueryParams = {}
   for (const p of relaxSteps) {
-    const result = filterBy(entries, p)
+    const result = filterBy(pool, p)
     if (result.length > 0) {
       filtered = result
       usedParams = p
@@ -101,6 +131,6 @@ export function retrieve(
     return br - ar
   })
 
-  const candidates = sorted.slice(0, MAX_CANDIDATES)
+  const candidates = selectDiverseCandidates(sorted, MAX_CANDIDATES)
   return { candidates, params: usedParams }
 }

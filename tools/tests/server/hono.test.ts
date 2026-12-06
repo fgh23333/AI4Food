@@ -260,6 +260,27 @@ describe('POST /api/ai/draft', () => {
     })
     expect(res.status).toBe(400)
   })
+
+  it('entries 不含某合法菜系（如川菜）时仍按 schema/enums.json 保留且不报菜系 warning', async () => {
+    const llmText = JSON.stringify({
+      name: '辣味坊',
+      cuisine: '川菜',
+      price_level: 3,
+      status: 'open',
+      address: '愚园路 100 号',
+      phone: '021-12345678',
+    })
+    const app = createApp(fakeLoader(entries), fakeLlm(llmText))
+    const res = await app.request('/api/ai/draft', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ description: '愚园路新开川菜馆辣味坊' }),
+    })
+    expect(res.status).toBe(200)
+    const body = await jsonBody<DraftBody>(res)
+    expect(body.draft.cuisine).toBe('川菜')
+    expect(body.warnings.some((w) => w.includes('菜系') || w.includes('cuisine'))).toBe(false)
+  })
 })
 
 describe('AI 推荐 trace 链路', () => {

@@ -82,6 +82,7 @@ function formatError(e: unknown): string {
     if (e.status === 400) return '输入内容无效，请检查后重试。'
     if (e.status === 502) return 'AI 响应解析失败，请换种问法重试。'
     if (e.status === 429) return '请求过于频繁，请稍后再试。'
+    if (e.status === 500) return e.message ? `AI 服务暂时异常：${e.message}` : 'AI 服务暂时异常，请稍后再试。'
     return `请求失败（${e.status}）：${e.message}`
   }
   if (e instanceof Error && e.name === 'AbortError') return '请求已取消。'

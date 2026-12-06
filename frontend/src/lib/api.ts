@@ -52,13 +52,7 @@ export async function askRecommendStream(
   let buffer = ''
   let result: RecommendResponse | null = null
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    // SSE 按空行分帧；这里按行处理（每帧含一个 data: 行）
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
+  const processLines = (lines: string[]): void => {
     for (const line of lines) {
       const trimmed = line.trim()
       if (!trimmed.startsWith('data:')) continue
@@ -71,13 +65,30 @@ export async function askRecommendStream(
         } else if (ev.type === 'result') {
           result = ev.data
         } else if (ev.type === 'error') {
-          throw new ApiError(ev.data.message, 502)
+          const status = ev.data.message.includes('JSON') ? 502 : 500
+          throw new ApiError(ev.data.message, status)
         }
       } catch (e) {
         if (e instanceof ApiError) throw e
         // 非 JSON 行忽略
       }
     }
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      // SSE 按空行分帧；这里按行处理（每帧含一个 data: 行）
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      processLines(lines)
+    }
+    buffer += decoder.decode()
+    if (buffer) processLines(buffer.split('\n'))
+  } finally {
+    reader.releaseLock()
   }
 
   if (!result) throw new ApiError('流式响应未返回结果', 502)
@@ -101,7 +112,17 @@ export async function generateDraft(description: string, signal?: AbortSignal): 
 
 async function safeText(res: Response): Promise<string> {
   try {
-    return await res.text()
+    const raw = await res.text()
+    if (!raw) return `HTTP ${res.status}`
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim()
+      }
+    } catch {
+      // 非 JSON 错误体回退原文
+    }
+    return raw
   } catch {
     return `HTTP ${res.status}`
   }
